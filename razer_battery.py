@@ -213,6 +213,8 @@ kernel32.WaitForSingleObject.restype = wt.DWORD
 kernel32.ReleaseMutex.argtypes = [HANDLE]
 kernel32.GetModuleHandleW.restype = HANDLE
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+kernel32.AttachConsole.argtypes = [wt.DWORD]
+kernel32.AttachConsole.restype = wt.BOOL
 kernel32.CreateEventW.restype = HANDLE
 kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
 kernel32.ResetEvent.argtypes = [HANDLE]
@@ -238,14 +240,21 @@ setupapi.SetupDiDestroyDeviceInfoList.argtypes = [HANDLE]
 
 hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(GUID)]
 hid.HidD_GetAttributes.argtypes = [HANDLE, ctypes.POINTER(HIDD_ATTRIBUTES)]
+hid.HidD_GetAttributes.restype = ctypes.c_ubyte
 hid.HidD_GetPreparsedData.argtypes = [HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+hid.HidD_GetPreparsedData.restype = ctypes.c_ubyte
 hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
+hid.HidD_FreePreparsedData.restype = ctypes.c_ubyte
 hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(HIDP_CAPS)]
 hid.HidP_GetCaps.restype = ctypes.c_long
 hid.HidD_GetProductString.argtypes = [HANDLE, ctypes.c_void_p, wt.ULONG]
+hid.HidD_GetProductString.restype = ctypes.c_ubyte
 hid.HidD_GetManufacturerString.argtypes = [HANDLE, ctypes.c_void_p, wt.ULONG]
+hid.HidD_GetManufacturerString.restype = ctypes.c_ubyte
 hid.HidD_SetFeature.argtypes = [HANDLE, ctypes.c_void_p, wt.ULONG]
+hid.HidD_SetFeature.restype = ctypes.c_ubyte
 hid.HidD_GetFeature.argtypes = [HANDLE, ctypes.c_void_p, wt.ULONG]
+hid.HidD_GetFeature.restype = ctypes.c_ubyte
 
 GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
 FILE_SHARE_RW = 0x3
@@ -1122,6 +1131,10 @@ def _dib(W, H):
 
 def render_text_fit(W, H, text, col, max_h, alpha_mul=1.0, weight=600):
     hbm, bits = _dib(W, H)
+    if not hbm or not bits.value:
+        if hbm:
+            gdi32.DeleteObject(hbm)
+        return [(0, 0, 0, 0)] * (W * H)
     mdc = gdi32.CreateCompatibleDC(None)
     old = gdi32.SelectObject(mdc, hbm)
     ctypes.memset(bits, 0, W * H * 4)
@@ -1304,6 +1317,10 @@ def draw_horizontal_battery(W, H, level, charging, light, dim=False):
 
 def pixels_to_hicon(S, px):
     hbm, bits = _dib(S, S)
+    if not hbm or not bits.value:
+        if hbm:
+            gdi32.DeleteObject(hbm)
+        return None
     data = bytearray(S * S * 4)
     for i, (r, g, b, a) in enumerate(px):
         pr = (r * a + 127) // 255
@@ -1314,6 +1331,9 @@ def pixels_to_hicon(S, px):
     row = ((S + 15) // 16) * 2
     mask_bits = ctypes.create_string_buffer(row * S)
     hmask = gdi32.CreateBitmap(S, S, 1, 1, mask_bits)
+    if not hmask:
+        gdi32.DeleteObject(hbm)
+        return None
     ii = ICONINFO(True, 0, 0, hmask, hbm)
     hicon = user32.CreateIconIndirect(ctypes.byref(ii))
     gdi32.DeleteObject(hmask)
@@ -1616,8 +1636,31 @@ GUID_CONSOLE_DISPLAY_STATE = make_guid("{6FE69556-704A-47A0-8F24-C28D936FDA47}")
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
 user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+user32.SystemParametersInfoW.restype = wt.BOOL
+user32.SetProcessDPIAware.argtypes = []
+user32.SetProcessDPIAware.restype = wt.BOOL
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+except AttributeError:
+    pass
+try:
+    user32.GetDpiForWindow.argtypes = [wt.HWND]
+    user32.GetDpiForWindow.restype = wt.UINT
+    user32.GetDpiForSystem.argtypes = []
+    user32.GetDpiForSystem.restype = wt.UINT
+    user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wt.UINT]
+    user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+except AttributeError:
+    pass
+kernel32.GetTickCount.argtypes = []
 kernel32.GetTickCount.restype = wt.DWORD
 shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+shell32.Shell_NotifyIconW.restype = wt.BOOL
 try:
     user32.RegisterSuspendResumeNotification.restype = HANDLE
     user32.RegisterSuspendResumeNotification.argtypes = [HANDLE, wt.DWORD]
@@ -1638,6 +1681,7 @@ except Exception:
     wtsapi32 = None
 
 WM_DESTROY, WM_CLOSE, WM_TIMER, WM_SETTINGCHANGE = 0x0002, 0x0010, 0x0113, 0x001A
+WM_DISPLAYCHANGE = 0x007E
 WM_POWERBROADCAST, WM_DEVICECHANGE, WM_WTSSESSION_CHANGE = 0x0218, 0x0219, 0x02B1
 WM_DPICHANGED, WM_ENDSESSION = 0x02E0, 0x0016
 PBT_APMSUSPEND, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0004, 0x0007, 0x0012
@@ -1689,6 +1733,7 @@ class Tray:
         self.reading = False
         self.reading_since = 0.0
         self.read_gen = 0
+        self._reread_pending = False
         self.result_q = queue.Queue()
         self.low_alerted = set()  # 已发过低电提醒的 dev_id
         self.retry_left = 15
@@ -1734,9 +1779,12 @@ class Tray:
     def icon_size(self):
         try:
             dpi = user32.GetDpiForWindow(self.hwnd) or user32.GetDpiForSystem()
-            return user32.GetSystemMetricsForDpi(49, dpi)
+            sz = user32.GetSystemMetricsForDpi(49, dpi)
+            if sz >= 16:
+                return sz
         except Exception:
-            return user32.GetSystemMetrics(49) or 16
+            pass
+        return max(16, user32.GetSystemMetrics(49) or 16)
 
     def nid(self, uid, flags):
         n = NOTIFYICONDATAW()
@@ -1859,7 +1907,30 @@ class Tray:
             specs.append((11, "mouse", style))
         return specs
 
-    def update_icons(self):
+    def _notify_icon_upsert(self, uid, n, allow_reset=False):
+        if uid in self.added:
+            if shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(n)):
+                return True
+            if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(n)):
+                return True
+            self.added.discard(uid)
+        else:
+            if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(n)):
+                self.added.add(uid)
+                return True
+            # Win11 TaskbarCreated/唤醒时图标槽可能仍留在 Explorer，NIM_ADD 会失败但 NIM_MODIFY 可直接恢复
+            if shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(n)):
+                self.added.add(uid)
+                return True
+        if allow_reset:
+            dn = self.nid(uid, 0)
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(dn))
+            if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(n)):
+                self.added.add(uid)
+                return True
+        return False
+
+    def update_icons(self, from_retry=False):
         S = self.icon_size()
         light = taskbar_is_light()
         self._theme_sig = (light, S)
@@ -1870,6 +1941,7 @@ class Tray:
             if uid not in want_uids:
                 self._delete_uid(uid)
 
+        any_failed = False
         for uid, dev_id, kind in specs:
             r = self.latest.get(dev_id)
             last = self.last.get(dev_id)
@@ -1893,26 +1965,31 @@ class Tray:
                 px = draw_dev_pct_icon(dev_id, S, level, charging, light, dim)
 
             new_ic = pixels_to_hicon(S, px)
+            if not new_ic:
+                any_failed = True
+                continue
             n = self.nid(uid, NIF_MESSAGE | NIF_ICON | NIF_TIP)
             n.hIcon = new_ic
             n.szTip = self.tooltip_for(dev_id)
-            if uid not in self.added:
-                if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(n)):
-                    self.added.add(uid)
+            ok = self._notify_icon_upsert(
+                uid, n, allow_reset=(from_retry and self.retry_left in (10, 5, 1))
+            )
+            if ok:
+                old = self.hicons.get(uid)
+                if old:
+                    user32.DestroyIcon(old)
+                self.hicons[uid] = new_ic
             else:
-                if not shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(n)):
-                    if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(n)):
-                        self.added.add(uid)
-                    else:
-                        self.added.discard(uid)
-                        self.retry_left = max(self.retry_left, 10)
-            old = self.hicons.get(uid)
-            if old:
-                user32.DestroyIcon(old)
-            self.hicons[uid] = new_ic
+                any_failed = True
+                user32.DestroyIcon(new_ic)
 
-        if len(self.added) < len(specs) and self.retry_left > 0:
-            user32.SetTimer(self.hwnd, TIMER_RETRY, 2000, None)
+        if any_failed or len(self.added) < len(specs):
+            if not from_retry:
+                self.retry_left = max(self.retry_left, 15)
+            if self.retry_left > 0:
+                user32.SetTimer(self.hwnd, TIMER_RETRY, 2000, None)
+            else:
+                user32.KillTimer(self.hwnd, TIMER_RETRY)
         else:
             user32.KillTimer(self.hwnd, TIMER_RETRY)
 
@@ -1937,6 +2014,7 @@ class Tray:
         self._suspend_until = 0.0
         self.retry_left = 15
         _good_tid.clear()
+        self._reread_pending = False
         if self.reading:
             self.read_gen += 1
             self.reading = False
@@ -1946,15 +2024,18 @@ class Tray:
         if self._wake_delays:
             user32.SetTimer(self.hwnd, TIMER_RESUME, self._wake_delays.pop(0), None)
 
-    def start_read(self):
+    def start_read(self, queue_if_busy=False):
         now = time.monotonic()
         if self.reading:
             # 20 秒看门狗（远大于 read_all 7 秒总超时）：若旧线程在系统休眠/驱动重置时卡住，自动解锁
             if now - self.reading_since < 20.0:
+                if queue_if_busy:
+                    self._reread_pending = True
                 return
             dlog("读取超过 20 秒未返回，重置读取状态")
             self.read_gen += 1
             self.reading = False
+        self._reread_pending = False
         self.reading = True
         self.reading_since = now
         self.read_gen += 1
@@ -1994,6 +2075,9 @@ class Tray:
             except queue.Empty:
                 break
         if res is None:
+            if self._reread_pending and not self.reading:
+                self._reread_pending = False
+                self.start_read()
             return
         self._last_poll_wall = time.time()
         thr = int(self.cfg.get("low_alert", 0) or 0)
@@ -2022,13 +2106,16 @@ class Tray:
             else:
                 user32.SetTimer(self.hwnd, TIMER_RESUME, self._wake_delays.pop(0), None)
         self.update_icons()
+        if self._reread_pending and not self.reading:
+            self._reread_pending = False
+            self.start_read()
 
     def _proc(self, hwnd, msg, wp, lp):
         try:
             if msg == WM_TRAY:
                 if lp == WM_LBUTTONUP:
                     self._suspend_until = 0.0
-                    self.start_read()
+                    self.start_read(queue_if_busy=True)
                 elif lp == WM_RBUTTONUP:
                     bring_or_launch_panel()
                 return 0
@@ -2049,20 +2136,25 @@ class Tray:
                 elif wp == TIMER_DEVCHANGE:
                     user32.KillTimer(hwnd, TIMER_DEVCHANGE)
                     self._suspend_until = 0.0
-                    self.start_read()
+                    _good_tid.clear()
+                    self.start_read(queue_if_busy=True)
                 elif wp == TIMER_RESUME:
                     user32.KillTimer(hwnd, TIMER_RESUME)
-                    self.start_read()
+                    self.start_read(queue_if_busy=True)
                 elif wp == TIMER_WAKE_MOUSE:
                     tick, idle_ms = last_input_info()
-                    if tick is not None and tick != self._sleep_input_tick and idle_ms < 4500:
-                        dlog("检测到用户操作，自动唤醒刷新鼠标电量")
-                        self._arm_mouse_wake_watch(False)
-                        self.start_read()
+                    if tick is not None and tick != self._sleep_input_tick:
+                        if idle_ms < 60000:
+                            dlog("检测到用户操作，自动唤醒刷新鼠标电量")
+                            self._arm_mouse_wake_watch(False)
+                            self.start_read(queue_if_busy=True)
+                        else:
+                            self._sleep_input_tick = tick
                 elif wp == TIMER_RETRY:
                     user32.KillTimer(hwnd, TIMER_RETRY)
-                    self.retry_left -= 1
-                    self.update_icons()
+                    if self.retry_left > 0:
+                        self.retry_left -= 1
+                        self.update_icons(from_retry=True)
                 return 0
             if msg == WM_POWERBROADCAST:
                 if wp == PBT_APMSUSPEND:
@@ -2091,6 +2183,9 @@ class Tray:
             if msg == WM_DEVICECHANGE:
                 user32.SetTimer(hwnd, TIMER_DEVCHANGE, 2000, None)
                 return 1
+            if msg == WM_DISPLAYCHANGE:
+                self.update_icons()
+                return 0
             if msg == WM_DPICHANGED:
                 self.update_icons()
                 return 0
@@ -2103,11 +2198,11 @@ class Tray:
                 self._suspend_until = 0.0
                 self.set_timer()
                 self.update_icons()
-                self.start_read()
+                self.start_read(queue_if_busy=True)
                 return 0
             if msg == WM_REFRESH:
                 self._suspend_until = 0.0
-                self.start_read()
+                self.start_read(queue_if_busy=True)
                 return 0
             if msg == self.msg_taskbar and msg:
                 self.added.clear()
@@ -2206,6 +2301,8 @@ def ui_font(root, display=False):
 def dwm_style(hwnd, dark, rounded=True):
     try:
         dwm = ctypes.WinDLL("dwmapi")
+        dwm.DwmSetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
         v = ctypes.c_int(1 if dark else 0)
         dwm.DwmSetWindowAttribute(wt.HWND(hwnd), 20, ctypes.byref(v), 4)
         if rounded:
@@ -2253,6 +2350,7 @@ class Panel:
         self.cards = {}
         self._had_focus = False
         self._imgs = []
+        self._notify_tray_after = False
         self.icon_font = fluent_icon_font(root)
         self.f_text = ui_font(root)
         self.f_disp = ui_font(root, True)
@@ -2261,7 +2359,7 @@ class Panel:
         self.place()
         root.deiconify()
         root.after(10, self.after_map)
-        self.refresh()
+        self.refresh(notify_tray=True)
         root.after(100, self.pump)
 
     def px(self, v):
@@ -2572,7 +2670,16 @@ class Panel:
         if self._had_focus and f is None:
             self.close()
 
+    def _notify_tray(self):
+        if not self._notify_tray_after:
+            return
+        self._notify_tray_after = False
+        hw = find_tray_hwnd()
+        if hw:
+            user32.PostMessageW(hw, WM_REFRESH, 0, 0)
+
     def close(self):
+        self._notify_tray()
         try:
             self.root.destroy()
         except Exception:
@@ -2580,9 +2687,7 @@ class Panel:
 
     def refresh(self, notify_tray=False):
         if notify_tray:
-            hw = find_tray_hwnd()
-            if hw:
-                user32.PostMessageW(hw, WM_REFRESH, 0, 0)
+            self._notify_tray_after = True
         if self.reading:
             return
         self.reading = True
@@ -2604,6 +2709,7 @@ class Panel:
                 res = self.q.get_nowait()
                 self.reading = False
                 self.show_all(res)
+                self._notify_tray()
         except queue.Empty:
             pass
         try:
