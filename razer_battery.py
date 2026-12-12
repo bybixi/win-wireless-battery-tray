@@ -644,12 +644,130 @@ def read_hecate_g3(cfg=None):
 
 
 # ════════════════════════════════════════════════════════════════════
-#  设备 3：Xbox Elite 2 手柄（蓝牙 LE 精确电量 / Xbox 无线适配器 & USB XInput）
+#  设备 3：Xbox Elite 2 手柄（蓝牙 LE GATT 实时直读 / PnP / Xbox 无线适配器 & USB XInput）
 # ════════════════════════════════════════════════════════════════════
 _KEY_BT_BAT = DEVPROPKEY(make_guid("{104EA319-6EE2-4701-BD47-8DDBF425BBE5}"), 2)
 _KEY_IS_CONN = DEVPROPKEY(make_guid("{83DA6326-97A6-4088-9453-A1923F573B29}"), 15)
 _KEY_NAME = DEVPROPKEY(make_guid("{B725F130-47EF-101A-A5F1-02608C9EEBAC}"), 10)
 _KEY_FRIENDLY = DEVPROPKEY(make_guid("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14)
+
+_GUID_BATT_SVC = make_guid("{0000180F-0000-1000-8000-00805F9B34FB}")
+_BTH_GATT_FORCE_READ_FROM_DEVICE = 0x00000004
+
+
+class BTH_LE_UUID(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("ShortUuid", wt.USHORT), ("LongUuid", GUID)]
+    _fields_ = [("IsShortUuid", wt.BOOLEAN), ("Value", _U)]
+
+
+class BTH_LE_GATT_CHARACTERISTIC(ctypes.Structure):
+    _fields_ = [
+        ("ServiceHandle", wt.USHORT),
+        ("CharacteristicUuid", BTH_LE_UUID),
+        ("AttributeHandle", wt.USHORT),
+        ("CharacteristicValueHandle", wt.USHORT),
+        ("IsBroadcastable", wt.BOOLEAN),
+        ("IsReadable", wt.BOOLEAN),
+        ("IsWritable", wt.BOOLEAN),
+        ("IsWritableWithoutResponse", wt.BOOLEAN),
+        ("IsSignedWritable", wt.BOOLEAN),
+        ("IsNotifiable", wt.BOOLEAN),
+        ("IsIndicatable", wt.BOOLEAN),
+        ("HasExtendedProperties", wt.BOOLEAN),
+    ]
+
+
+_BTHAPIS = None
+
+
+def _get_bthapis():
+    global _BTHAPIS
+    if _BTHAPIS is not None:
+        return _BTHAPIS
+    try:
+        bth = ctypes.WinDLL("BluetoothAPIs.dll")
+        bth.BluetoothGATTGetCharacteristics.argtypes = [
+            HANDLE, ctypes.c_void_p, wt.USHORT, ctypes.c_void_p,
+            ctypes.POINTER(wt.USHORT), wt.ULONG,
+        ]
+        bth.BluetoothGATTGetCharacteristics.restype = ctypes.c_long
+        bth.BluetoothGATTGetCharacteristicValue.argtypes = [
+            HANDLE, ctypes.POINTER(BTH_LE_GATT_CHARACTERISTIC), wt.ULONG,
+            ctypes.c_void_p, ctypes.POINTER(wt.USHORT), wt.ULONG,
+        ]
+        bth.BluetoothGATTGetCharacteristicValue.restype = ctypes.c_long
+        _BTHAPIS = bth
+        return bth
+    except OSError:
+        return None
+
+
+def _read_ble_gatt_battery(mac_hex):
+    """绕过 Windows PnP 属性缓存，直接从 BLE GATT Battery Service (0x180F / 0x2A19) 强制读取设备电量。"""
+    bth = _get_bthapis()
+    if not bth or not mac_hex:
+        return None
+    mac_l = mac_hex.lower()
+    hdev = setupapi.SetupDiGetClassDevsW(ctypes.byref(_GUID_BATT_SVC), None, None, 0x12)
+    if hdev in (None, INVALID_HANDLE_VALUE):
+        return None
+    try:
+        i = 0
+        cb = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        while True:
+            did = SP_DEVICE_INTERFACE_DATA()
+            did.cbSize = ctypes.sizeof(did)
+            if not setupapi.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(_GUID_BATT_SVC), i, ctypes.byref(did)):
+                break
+            i += 1
+            need = wt.DWORD(0)
+            setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(did), None, 0, ctypes.byref(need), None)
+            if not need.value:
+                continue
+            buf = ctypes.create_string_buffer(need.value + 4)
+            struct.pack_into("I", buf, 0, cb)
+            if not setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(did), buf, need, None, None):
+                continue
+            path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+            if mac_l not in path.lower():
+                continue
+            h = kernel32.CreateFileW(path, GENERIC_READ, FILE_SHARE_RW, None, OPEN_EXISTING, 0, None)
+            if h in (None, INVALID_HANDLE_VALUE):
+                continue
+            try:
+                cnt = wt.USHORT(0)
+                bth.BluetoothGATTGetCharacteristics(h, None, 0, None, ctypes.byref(cnt), 0)
+                if not cnt.value:
+                    continue
+                chars = (BTH_LE_GATT_CHARACTERISTIC * cnt.value)()
+                got = wt.USHORT(0)
+                if bth.BluetoothGATTGetCharacteristics(h, None, cnt.value, chars, ctypes.byref(got), 0) != 0:
+                    continue
+                for c in chars[:got.value]:
+                    if not (c.CharacteristicUuid.IsShortUuid and c.CharacteristicUuid.Value.ShortUuid == 0x2A19):
+                        continue
+                    nd = wt.USHORT(0)
+                    bth.BluetoothGATTGetCharacteristicValue(
+                        h, ctypes.byref(c), 0, None, ctypes.byref(nd), _BTH_GATT_FORCE_READ_FROM_DEVICE
+                    )
+                    if nd.value < 5:
+                        continue
+                    vb = ctypes.create_string_buffer(nd.value)
+                    hr = bth.BluetoothGATTGetCharacteristicValue(
+                        h, ctypes.byref(c), nd.value, vb, ctypes.byref(nd), _BTH_GATT_FORCE_READ_FROM_DEVICE
+                    )
+                    if hr == 0:
+                        sz = struct.unpack_from("<I", vb, 0)[0]
+                        if sz >= 1 and len(vb) >= 5:
+                            val = vb.raw[4]
+                            if val <= 100:
+                                return int(val)
+            finally:
+                kernel32.CloseHandle(h)
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    return None
 
 
 def _setupdi_prop_str(h, did, key):
@@ -664,7 +782,7 @@ def _setupdi_prop_str(h, did, key):
 
 
 def _read_xbox_ble():
-    """蓝牙 LE 连接时通过 DEVPKEY_Bluetooth_Battery 读取精确 0..100% 电量。"""
+    """蓝牙 LE 连接时优先直读 GATT 0x2A19 实时电量，失败时回退到 DEVPKEY_Bluetooth_Battery 缓存。"""
     h = setupapi.SetupDiGetClassDevsW(None, None, None, 0x06)  # DIGCF_ALLCLASSES | DIGCF_PRESENT
     if h in (None, INVALID_HANDLE_VALUE):
         return None
@@ -690,13 +808,20 @@ def _read_xbox_ble():
                                                      ctypes.byref(pt), ctypes.byref(conn), 1, ctypes.byref(need), 0)
             if not (okc and conn.value != 0):
                 continue
+            m = re.search(r"DEV_([0-9A-F]{12})", iid, re.I)
+            gatt_bat = _read_ble_gatt_battery(m.group(1)) if m else None
             bat = ctypes.c_ubyte(0)
             okb = setupapi.SetupDiGetDevicePropertyW(h, ctypes.byref(did), ctypes.byref(_KEY_BT_BAT),
                                                      ctypes.byref(pt), ctypes.byref(bat), 1, ctypes.byref(need), 0)
-            if okb and bat.value <= 100:
-                dlog(f"[gamepad] BLE connected {nm!r} bat={bat.value}%")
-                return Reading("gamepad", True, int(bat.value), False, "蓝牙 LE",
-                               state="ok", detail="蓝牙 GATT 精确电量")
+            pnp_bat = int(bat.value) if (okb and bat.value <= 100) else None
+            if gatt_bat is not None:
+                dlog(f"[gamepad] BLE GATT force-read {nm!r} gatt={gatt_bat}% pnp={pnp_bat}%")
+                return Reading("gamepad", True, gatt_bat, False, "蓝牙 LE",
+                               state="ok", detail="蓝牙 GATT 实时直读")
+            if pnp_bat is not None:
+                dlog(f"[gamepad] BLE PnP fallback {nm!r} bat={pnp_bat}%")
+                return Reading("gamepad", True, pnp_bat, False, "蓝牙 LE",
+                               state="ok", detail="蓝牙 PnP 缓存电量")
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(h)
     return None
@@ -713,7 +838,8 @@ class XINPUT_STATE(ctypes.Structure):
 
 
 class XINPUT_BATTERY_INFORMATION(ctypes.Structure):
-    _fields_ = [("BatteryType", ctypes.c_ubyte), ("BatteryLevel", ctypes.c_ubyte)]
+    _fields_ = [("BatteryType", wt.c_ubyte if hasattr(wt, "c_ubyte") else ctypes.c_ubyte),
+                ("BatteryLevel", ctypes.c_ubyte)]
 
 
 _XINPUT = None
@@ -741,40 +867,66 @@ def _get_xinput():
 _XINPUT_LEVEL_MAP = {0: (10, "极低"), 1: (25, "偏低"), 2: (70, "中等"), 3: (100, "满电")}
 
 
+def _xinput_to_reading(u, bi):
+    if bi.BatteryType == 1:         # BATTERY_TYPE_WIRED（USB 有线/充电中）
+        pct, tag = _XINPUT_LEVEL_MAP.get(bi.BatteryLevel, (70, "充电中"))
+        charging = (bi.BatteryLevel < 3)
+        detail = f"有线充电中 · {tag}" if charging else "USB 有线 · 已充满"
+        return Reading("gamepad", True, pct, charging, "USB 有线",
+                       state="ok", detail=detail, approx=True)
+    if bi.BatteryType in (2, 3):    # ALKALINE / NIMH（无线电池）
+        pct, tag = _XINPUT_LEVEL_MAP.get(bi.BatteryLevel, (70, "中等"))
+        return Reading("gamepad", True, pct, False, f"Xbox 适配器 · {tag}",
+                       state="ok", detail="XInput 4 档电量（蓝牙模式可直读精确%）", approx=True)
+    return None
+
+
 def read_xbox_elite2(cfg=None):
-    # 1. 优先蓝牙 LE（精确百分比）
+    xi = _get_xinput()
+    wireless_rf = []
+    unknown_slots = []
+    if xi:
+        for u in range(4):
+            st = XINPUT_STATE()
+            if xi.XInputGetState(u, ctypes.byref(st)) != 0:
+                continue
+            bi = XINPUT_BATTERY_INFORMATION()
+            rc = xi.XInputGetBatteryInformation(u, 0, ctypes.byref(bi))
+            dlog(f"[gamepad] XInput[{u}] rc={rc} type={bi.BatteryType} level={bi.BatteryLevel}")
+            if rc != 0:
+                continue
+            if bi.BatteryType == 1:
+                return _xinput_to_reading(u, bi)
+            if bi.BatteryType in (2, 3):
+                wireless_rf.append((u, bi))
+            elif bi.BatteryType == 0:
+                unknown_slots.append(u)
+
+    # 2. 蓝牙 LE（优先 GATT 实时直读，回退 PnP 缓存）
     ble = _read_xbox_ble()
     if ble:
         return ble
 
-    # 2. Xbox 无线适配器 / USB 有线（XInput 1.4）
-    xi = _get_xinput()
+    # 3. Xbox 无线适配器（XInput 无线电池）
+    if wireless_rf:
+        return _xinput_to_reading(*wireless_rf[0])
+
+    # 4. USB/适配器刚唤醒时 XInput BatteryType 可能短暂为 0，等待 120ms 再复查一次
+    if xi and unknown_slots:
+        time.sleep(0.12)
+        for u in unknown_slots:
+            bi = XINPUT_BATTERY_INFORMATION()
+            rc = xi.XInputGetBatteryInformation(u, 0, ctypes.byref(bi))
+            dlog(f"[gamepad] XInput[{u}] retry rc={rc} type={bi.BatteryType} level={bi.BatteryLevel}")
+            if rc == 0:
+                r = _xinput_to_reading(u, bi)
+                if r:
+                    return r
+        return Reading("gamepad", False, None, False, "Xbox 手柄",
+                       msg="已连接，暂未获取到电量", state="error")
+
     if not xi:
         return Reading("gamepad", state="error", msg="系统缺少 xinput1_4.dll")
-    for u in range(4):
-        st = XINPUT_STATE()
-        if xi.XInputGetState(u, ctypes.byref(st)) != 0:
-            continue
-        bi = XINPUT_BATTERY_INFORMATION()
-        rc = xi.XInputGetBatteryInformation(u, 0, ctypes.byref(bi))
-        if rc == 0 and bi.BatteryType == 0:
-            time.sleep(0.12)            # 刚唤醒时给驱动一点时间更新电量包
-            rc = xi.XInputGetBatteryInformation(u, 0, ctypes.byref(bi))
-        dlog(f"[gamepad] XInput[{u}] rc={rc} type={bi.BatteryType} level={bi.BatteryLevel}")
-        if rc != 0:
-            continue
-        if bi.BatteryType == 1:         # BATTERY_TYPE_WIRED（USB 有线/充电中）
-            pct, tag = _XINPUT_LEVEL_MAP.get(bi.BatteryLevel, (100, "充电中"))
-            if bi.BatteryLevel == 0:
-                pct, tag = 100, "有线供电"
-            return Reading("gamepad", True, pct, True, "USB 有线",
-                           state="ok", detail=f"有线充电中 · {tag}", approx=True)
-        if bi.BatteryType in (2, 3):    # ALKALINE / NIMH（无线电池）
-            pct, tag = _XINPUT_LEVEL_MAP.get(bi.BatteryLevel, (70, "中等"))
-            return Reading("gamepad", True, pct, False, f"Xbox 适配器 · {tag}",
-                           state="ok", detail="XInput 4 档电量（蓝牙模式可显示精确%）", approx=True)
-        return Reading("gamepad", True, 100, False, "Xbox 适配器",
-                       state="ok", detail="已连接（等待电量汇报）", approx=True)
     return Reading("gamepad", state="absent", msg="手柄未开机或未连接")
 
 
