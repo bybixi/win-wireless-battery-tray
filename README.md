@@ -1,3 +1,20 @@
+## Rust 2.0 预览版
+
+本分支保留 Python 版。Rust 项目位于 [rust](rust)，在 Windows x64 上使用稳定版 Rust 构建。
+
+    cd rust
+    cargo test --locked --release
+    cargo build --locked --release
+    .\target\release\wireless-battery-tray.exe --settings
+
+程序独立运行，无需 Python。可复制原 config.json 到 EXE 同级目录。外设设置与原版共用字段。试用时请勿同时开启两个版本的自启。
+
+- 默认启动托盘。左键刷新，右键打开面板。使用 --settings 打开独立设置窗口，--monitor 打开硬件监测，--quit 退出 Rust 托盘。
+- 支持传感器统计、曲线、阈值提醒、置顶小窗、托盘数值和 CSV。NVIDIA 详情默认关闭，开启可能唤醒独显。输入功率为估算，不能确认 USB-C PD 档位。
+- --once 查询外设，--scan 列出支持的设备，--sensors 打印硬件读数，可追加 --nvidia。高级 HID 标定工具仍在 Python 版。
+- 已测试离线刷新与界面切换。雷蛇、漫步者和 Xbox 的连接、充电、断线重连及睡眠恢复仍需实机验证。
+
+---
 # Win Wireless Battery Tray（Windows 无线外设电量托盘）
 
 一款**零第三方依赖**的 Windows 10/11 任务栏无线外设电量提示工具，仅使用 Python 标准库 + `ctypes`（Win32 API）+ `tkinter` 实现。
@@ -82,3 +99,4 @@ python  razer_battery.py --debug      # 配合任意模式在控制台输出调�
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
+
