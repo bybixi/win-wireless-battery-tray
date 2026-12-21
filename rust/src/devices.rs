@@ -43,6 +43,7 @@ pub fn pick(c: &Value, dev: &Value) -> usize {
             let l = level(v).unwrap_or(101);
             let charging = v["charging"] == true;
             (
+                l > 100,
                 v["cached"] == true,
                 !(c["tray_mode"] == "smart" && charging && l <= 80),
                 l,
@@ -530,6 +531,23 @@ mod tests {
         assert_eq!(level(&a), Some(75));
         assert_eq!(a["charging"], true);
         assert!(parse_g3(&[0; 8], true).is_none());
+    }
+    #[test]
+
+    fn reconnect_priority() {
+        let cfg = json!({"tray_mode":"smart"});
+        let mut devices = json!([{"cached":true,"level":70},{},{}]);
+        assert_eq!(pick(&cfg, &devices), 0);
+        devices[1] = reading(77, false, "");
+        assert_eq!(pick(&cfg, &devices), 1);
+        devices[0] = reading(70, false, "");
+        assert_eq!(pick(&cfg, &devices), 0);
+    }
+    #[test]
+    fn offline_headset_does_not_report_stale_level() {
+        let b = [208, 53, 187, 10, 0, 0, 77, 0];
+        assert_eq!(level(&parse_g3(&b, false).unwrap()), None);
+        assert_eq!(level(&parse_g3(&b, true).unwrap()), Some(77));
     }
     #[test]
     fn smart() {
