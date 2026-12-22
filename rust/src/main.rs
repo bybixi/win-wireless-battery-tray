@@ -2,6 +2,7 @@
 #[macro_use]
 mod lazy;
 mod app;
+mod art;
 mod devices;
 mod draw;
 mod history;

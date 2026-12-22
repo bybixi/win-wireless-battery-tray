@@ -193,17 +193,36 @@ impl Canvas {
         self.hit(x, y, w, 30, id)
     }
     pub fn device(&self, i: usize, x: i32, y: i32, n: i32, color: Color) {
-        self.font(
-            x,
-            y,
-            n,
-            n,
-            ["\u{e962}", "\u{e7f6}", "\u{e7fc}"][i % 3],
-            n * 4 / 5,
-            color,
-            CENTER,
-            "Segoe Fluent Icons",
-        )
+        let side = self.p(n) as usize;
+        let px = crate::art::raster(side, |x, y| {
+            if crate::art::shape(i, x * 24. / side as f32, y * 24. / side as f32, false) {
+                0xff000000 | color
+            } else {
+                0xff000000 | self.theme.bg
+            }
+        });
+        unsafe {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
+            info.bmiHeader.biWidth = side as i32;
+            info.bmiHeader.biHeight = -(side as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            SetDIBitsToDevice(
+                self.dc,
+                self.p(x),
+                self.p(y),
+                side as _,
+                side as _,
+                0,
+                0,
+                0,
+                side as _,
+                px.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            );
+        }
     }
 }
 pub unsafe fn paint(
@@ -248,6 +267,111 @@ unsafe fn dib(size: i32) -> (HBITMAP, *mut u32) {
     let b = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
     (b, ptr.cast())
 }
+unsafe fn pixels(
+    side: i32,
+    device: usize,
+    num: &str,
+    pct: Option<u64>,
+    charging: bool,
+    style: &str,
+    dark: bool,
+) -> Vec<u32> {
+    let mut out = crate::art::tray(side as usize, device, pct, charging, style, dark);
+    if style == "bt_single" {
+        return out;
+    }
+    // Measure the visible ink rather than the font's line box, including minus signs.
+    let size = 256;
+    let (bmp, bits) = dib(size);
+    if bits.is_null() {
+        return out;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    let old = SelectObject(dc, bmp);
+    let c = Canvas {
+        dc,
+        theme: Theme::new(false),
+        scale: 1.,
+        w: size,
+        h: size,
+        hits: vec![],
+    };
+    c.fill(0, 0, size, size, 0);
+    c.font(0, 0, size, size, num, -86, 0xffffff, CENTER, "Segoe UI");
+    GdiFlush();
+    let src = std::slice::from_raw_parts(bits, (size * size) as usize);
+    let (mut l, mut t, mut r, mut b) = (size, size, 0, 0);
+    for (j, p) in src.iter().enumerate() {
+        if p & 255 != 0 {
+            let x = j as i32 % size;
+            let y = j as i32 / size;
+            l = l.min(x);
+            r = r.max(x + 1);
+            t = t.min(y);
+            b = b.max(y + 1)
+        }
+    }
+    if l < r && t < b {
+        let top = if style == "pct_only" {
+            0
+        } else {
+            (side as f32 * 0.55).round() as i32
+        };
+        let height = if top == 0 {
+            (side as f32 * 0.78).round() as i32
+        } else {
+            side - top
+        };
+        let scale =
+            ((side - 1) as f32 / (r - l) as f32).min(height as f32 / (b - t).max(60) as f32);
+        let w = ((r - l) as f32 * scale).round() as i32;
+        let stretch = if top == 0 && num.chars().count() >= 3 {
+            1.42
+        } else {
+            1.0
+        };
+        let h = (((b - t) as f32 * scale * stretch).round() as i32).clamp(1, height);
+        let x0 = (side - w) / 2;
+        let y0 = top + (side - top - h) / 2;
+        let col: u32 = if charging {
+            if dark {
+                0x75efb0
+            } else {
+                0x007246
+            }
+        } else if pct.is_some_and(|v| v <= 20) {
+            if dark {
+                0xff8888
+            } else {
+                0xb32234
+            }
+        } else if dark {
+            0xffffff
+        } else {
+            0x151c26
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let mut a = 0;
+                for v in 0..6 {
+                    for u in 0..6 {
+                        let sx = l + (12 * x + 2 * u + 1) * (r - l) / (12 * w);
+                        let sy = t + (12 * y + 2 * v + 1) * (b - t) / (12 * h);
+                        a += src[(sy * size + sx) as usize] & 255;
+                    }
+                }
+                a = (a / 36 * 115 / 100).min(255);
+                let ch = |k: u32| ((col >> k) & 255) * a / 255;
+                out[((y + y0) * side + x + x0) as usize] =
+                    (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+            }
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    out
+}
 pub unsafe fn glyph(
     device: usize,
     num: &str,
@@ -256,85 +380,12 @@ pub unsafe fn glyph(
     style: &str,
 ) -> HICON {
     let side = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()).clamp(16, 64);
-    let large = side * 4;
-    let (source, bits) = dib(large);
     let (dest, out) = dib(side);
-    if bits.is_null() || out.is_null() {
-        DeleteObject(source);
-        DeleteObject(dest);
+    if out.is_null() {
         return null_mut();
     }
-    let dc = CreateCompatibleDC(null_mut());
-    let old = SelectObject(dc, source);
-    let c = Canvas {
-        dc,
-        theme: Theme::new(false),
-        scale: large as f32 / 64.,
-        w: 64,
-        h: 64,
-        hits: vec![],
-    };
-    c.fill(0, 0, 64, 64, 0);
-    let fg = 0xffffff;
-    let text = |y, h, n: i32| c.font(0, y, 64, h, num, -n, fg, CENTER, "Segoe UI");
-    match style {
-        "bt_single" => {
-            c.device(device, 0, 8, 46, fg);
-            c.round(47, 6, 16, 52, 4, fg);
-            c.fill(50, 10, 10, 44, 0);
-            let z = (pct.unwrap_or(0) * 42 / 100) as i32;
-            if z > 0 {
-                c.fill(51, 53 - z, 8, z, fg)
-            }
-        }
-        "bat_pct" => {
-            c.round(8, 4, 44, 23, 4, fg);
-            c.fill(12, 8, 36, 15, 0);
-            c.fill(14, 10, (pct.unwrap_or(0) * 32 / 100) as i32, 11, fg);
-            c.fill(54, 10, 4, 11, fg);
-            text(28, 36, if num.len() > 2 { 32 } else { 38 })
-        }
-        "pct_only" => text(0, 64, if num.len() > 2 { 33 } else { 48 }),
-        _ => {
-            c.device(device, 14, -2, 36, fg);
-            text(28, 36, if num.len() > 2 { 31 } else { 38 })
-        }
-    }
-    GdiFlush();
-    let dark = !light(true);
-    let col = if charging {
-        if dark {
-            0x70edaa
-        } else {
-            0x04744b
-        }
-    } else if pct.is_some_and(|p| p <= 20) {
-        if dark {
-            0xff9797
-        } else {
-            0xc92936
-        }
-    } else if dark {
-        0xffffff
-    } else {
-        0x111111
-    };
-    for y in 0..side {
-        for x in 0..side {
-            let mut a = 0u32;
-            for j in 0..4 {
-                for k in 0..4 {
-                    a += *bits.add(((y * 4 + j) * large + x * 4 + k) as usize) & 255
-                }
-            }
-            a /= 16;
-            let ch = |shift: u32| ((col >> shift) & 255u32) * a / 255;
-            *out.add((y * side + x) as usize) = a << 24 | ch(16) << 16 | ch(8) << 8 | ch(0);
-        }
-    }
-    SelectObject(dc, old);
-    DeleteObject(source);
-    DeleteDC(dc);
+    let data = pixels(side, device, num, pct, charging, style, !light(true));
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
     let mask = CreateBitmap(side, side, 1, 1, null());
     let icon = CreateIconIndirect(&ICONINFO {
         fIcon: 1,
@@ -368,4 +419,36 @@ pub unsafe fn notify(hwnd: HWND, id: u32, icon: HICON, tip: &str, balloon: &str)
     let ok = Shell_NotifyIconW(NIM_MODIFY, &n) != 0 || Shell_NotifyIconW(NIM_ADD, &n) != 0;
     DestroyIcon(icon);
     ok
+}
+#[test]
+fn render_sheet() {
+    let Ok(dir) = std::env::var("TRAY_PREVIEW") else {
+        return;
+    };
+    for side in [16, 20, 24, 32] {
+        let mut sheet = vec![];
+        for dark in [true, false] {
+            for style in ["bt_single", "dev_pct", "bat_pct", "pct_only"] {
+                for (i, n, ch) in [
+                    (0, Some(72), false),
+                    (1, Some(31), false),
+                    (2, Some(12), false),
+                    (0, Some(85), true),
+                    (2, Some(100), false),
+                    (1, None, false),
+                ] {
+                    let num = n.map(|n: u64| n.to_string()).unwrap_or("–".into());
+                    let px = unsafe { pixels(side, i, &num, n, ch, style, dark) };
+                    for p in px {
+                        sheet.extend(p.to_le_bytes())
+                    }
+                }
+            }
+        }
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{side}.raw")),
+            sheet,
+        )
+        .unwrap()
+    }
 }
